@@ -1,0 +1,35 @@
+{
+  "info": {
+    "name": "EcoMarket API",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [{ "key": "baseUrl", "value": "http://localhost:3000" }],
+  "item": [
+    {
+      "name": "Health",
+      "request": { "method": "GET", "url": "{{baseUrl}}/api/health" }
+    },
+    {
+      "name": "Get marketplace state",
+      "request": { "method": "GET", "url": "{{baseUrl}}/api/state" }
+    },
+    {
+      "name": "Demo login",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": { "mode": "raw", "raw": "{\"email\":\"nadia@email.com\",\"password\":\"ecomarket\"}" },
+        "url": "{{baseUrl}}/api/auth/login"
+      }
+    },
+    {
+      "name": "Register buyer or seller",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": { "mode": "raw", "raw": "{\"name\":\"Demo User\",\"email\":\"demo@example.com\",\"location\":\"Bandung\",\"role\":\"buyer\",\"password\":\"secret1\"}" },
+        "url": "{{baseUrl}}/api/auth/register"
+      }
+    }
+  ]
+}
