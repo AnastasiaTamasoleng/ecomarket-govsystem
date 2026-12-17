@@ -214,7 +214,7 @@ function fallbackAnswer(question, role, context) {
 }
 
 async function callGemini({ question, role, context, apiKey, fetchImpl = fetch }) {
-  const model = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+  const model = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
 
   const systemInstruction = [
@@ -241,7 +241,7 @@ async function callGemini({ question, role, context, apiKey, fetchImpl = fetch }
     ],
     generationConfig: {
       temperature: 0.2,
-      maxOutputTokens: 450
+      maxOutputTokens: 2000
     }
   };
 
@@ -263,6 +263,22 @@ async function callGemini({ question, role, context, apiKey, fetchImpl = fetch }
     throw new Error("Gemini API returned an empty response");
   }
   return reply;
+}
+
+// Explains the ranking; the ranking itself never depends on Gemini.
+async function explainMatches({ demand, ranked, apiKey, fetchImpl = fetch }) {
+  if (!ranked.length) return { text: "No matching seller yet. Try a higher price, a wider radius or a later deadline.", mode: "local" };
+  const rows = ranked.map((m, i) => `${i + 1}. ${m.listing.seller.name}: ${m.listing.item}, ${m.listing.quantity - m.listing.reserved} ${m.listing.unit} at ${formatIdr(m.listing.price)}, ${m.km ? `about ${m.km} km away` : "same area"}, match ${m.score}%`);
+  const local = { text: `Ranked by material, quantity, price and distance:\n${rows.join("\n")}`, mode: "local" };
+  if (!String(apiKey || "").trim()) return local;
+  try {
+    const context = { demand: { item: demand.item, quantity: demand.quantity - demand.fulfilled, unit: demand.unit, targetPrice: demand.price, area: demand.location }, rankedSellers: rows };
+    const text = await callGemini({ question: "In under 90 words, explain which seller in rankedSellers I should contact first and why. Do not change the ranking.", role: "buyer", context, apiKey: String(apiKey).trim(), fetchImpl });
+    return { text, mode: "gemini" };
+  } catch (error) {
+    console.warn("Match explanation fallback:", error.message);
+    return local;
+  }
 }
 
 async function generateAssistantReply({ question, role, state, apiKey = process.env.GEMINI_API_KEY, fetchImpl = fetch }) {
@@ -299,6 +315,7 @@ async function generateAssistantReply({ question, role, state, apiKey = process.
 
 module.exports = {
   buildPublicMarketplaceContext,
+  explainMatches,
   fallbackAnswer,
   generateAssistantReply
 };

@@ -1,26 +1,29 @@
 # EcoMarket
 
-EcoMarket is a Node.js and Express waste and recycling marketplace. Sellers list sorted waste and used items, buyers post material demands, and the government (admin) approves accounts, moderates listings, resolves disputes, and monitors recycling analytics. Data is stored in JSON files under `data/`.
+EcoMarket is a Node.js and Express waste and recycling marketplace. Sellers list sorted waste and used items, buyers post material demands, and the government (admin) approves accounts, moderates listings, resolves disputes, and monitors recycling analytics. Data is stored in Supabase.
 
-## Run locally
+## Setup
 
-```bash
-npm install
-npm start
-```
+1. In Supabase, open **SQL Editor**, paste `supabase/schema.sql`, and run it once.
+2. Under **Authentication > URL Configuration**, set Site URL to `http://localhost:3000`.
+3. Copy `.env.example` to `.env` and fill in the values.
+4. Run `npm install`, then `npm start`.
+5. Register, click the email link, then run `supabase/make-admin.sql` with your email to make the first admin.
 
-Open [http://localhost:3000](http://localhost:3000). Copy `.env.example` to `.env` if you want to customize `PORT` or enable Google Gemini for the AI Assistant:
+Run `npm test` for the server tests.
 
-```env
-PORT=3000
-GEMINI_API_KEY=your_key_here
-```
+Database scripts, run once each in this order: `schema.sql`, `phase2.sql`, `phase3.sql`, `phase4.sql`.
 
-If `GEMINI_API_KEY` is omitted, the AI Assistant automatically answers using local search over current listings and demands.
+## Deploy (Vercel)
+
+1. Push the project to GitHub (`.env` stays out).
+2. Import the repository in Vercel and add the `.env` values as environment variables. Set `APP_URL` to the Vercel address and `NODE_ENV` to `production`.
+3. In Supabase, **Authentication > URL Configuration**, set Site URL to the same address.
+4. Change the passwords of the demo accounts, or delete them: they are public in this file.
 
 ## Demo accounts
 
-All demo accounts use the password `ecomarket`.
+Create them with `node scripts/seed-demo.js`. All use the password `ecomarket`. They are for testing only: remove them in Supabase before real users join.
 
 | Role | Name | Email | Status |
 | --- | --- | --- | --- |
@@ -28,16 +31,3 @@ All demo accounts use the password `ecomarket`.
 | Seller | Sari Daur Ulang | `sari@email.com` | Verified |
 | Seller | Budi Santoso | `budi@email.com` | Pending verification |
 | Admin | Dinas Lingkungan | `admin@ecomarket.id` | Active |
-
-## API
-
-- `GET /api/health` — health check
-- `GET /api/state` — read marketplace data
-- `PUT /api/state` — save marketplace data
-- `POST /api/auth/login` — authenticate with `{ "email": "...", "password": "..." }`
-- `POST /api/auth/register` — create a pending buyer or seller account
-- `POST /api/ai/chat` — server-side AI Assistant (`{ "question": "...", "role": "buyer" | "seller" }`)
-
-## Tests
-
-Run `npm test`.

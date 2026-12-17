@@ -3,16 +3,19 @@ const MAT = window.ECOMARKET_MATERIALS;
 const initialState = {
   activeRole: "buyer",
   page: "home",
-  userName: "Nadia Putri",
+  userName: "",
+  currentUserId: null,
   users: [],
   materials: [],
-  paymentMethods: [],
   demands: [],
   offers: [],
   transactions: [],
   payments: [],
   disputes: [],
-  notifications: []
+  notifications: [],
+  invites: [],
+  matches: {},
+  feePercent: 0
 };
 
 let state = structuredClone(initialState);
@@ -26,22 +29,100 @@ let aiMessages = {
 };
 let pendingPhotoDataUrl = "";
 
-function saveState() {
-  const snapshot = JSON.stringify(state);
-  saveQueue = saveQueue
-    .catch(() => {})
-    .then(async () => {
-      const response = await fetch("/api/state", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: snapshot
-      });
-      if (!response.ok) throw new Error(`Save failed: ${response.status}`);
-    })
-    .catch((error) => {
-      console.error("EcoMarket could not save data.", error);
-      toast("Changes could not be saved. Check server connection.", "warning");
-    });
+function txModal(id) {
+  const t = state.transactions.find((x) => x.id === id);
+  if (!t) return;
+  const me = currentUser();
+  const buyer = t.buyer === me.name;
+  const seller = t.seller === me.name;
+  const form = (step, label, fields = "") => `<form data-form="tx" data-id="${esc(t.id)}" data-step="${step}">${fields}<button class="btn" type="submit">${label}</button></form>`;
+  const input = (name, label, type, extra = "") => `<div class="field"><label>${label}</label><input class="form-control" name="${name}" type="${type}" required ${extra}></div>`;
+  const photo = (label) => input("file", label, "file", 'accept="image/jpeg,image/png"');
+  const reason = input("reason", "Reason", "text");
+  const image = (src, label) => (src ? `<p>${label}<br><img src="${esc(src)}" alt="${label}" style="max-width:100%"></p>` : "");
+  const actions = [];
+  if (t.step === "accepted" && buyer) actions.push(form("propose", "Suggest pickup time", input("pickup", "Pickup time (WIB)", "datetime-local")));
+  if (t.step === "accepted" && seller && t.pickup) actions.push(form("confirm_pickup", "Confirm pickup time"));
+  if (t.step === "scheduled" && buyer) actions.push(form("record", "Save handover", input("weight", `Actual ${esc(t.unit)}`, "number", `step="any" min="0.01" max="${t.quantity}"`) + input("quality", "Quality", "text") + photo("Handover photo")));
+  if (["accepted", "scheduled"].includes(t.step) && (buyer || seller)) actions.push(form("cancel", "Cancel deal", reason));
+  if (t.step === "recorded" && seller) actions.push(form("agree", "Agree with record"), form("dispute", "Dispute record", reason));
+  if (t.step === "disputed" && me.role === "admin") actions.push(form("resolve_approve", "Approve record", reason), form("resolve_cancel", "Cancel deal", reason));
+  if (t.step === "collected" && buyer) actions.push(form("pay", `Upload proof for ${money(t.total + Math.round(t.total * t.feePercent / 100))} (incl. ${t.feePercent}% fee)`, photo("Transfer proof")));
+  if (t.step === "paid" && seller) actions.push(form("confirm_payment", "Confirm payment received"));
+  openModal(`<div class="modal-kicker">${esc(t.status)}</div><h2 id="modal-title">${esc(t.title)}</h2><p class="modal-intro">${esc(t.buyer)} × ${esc(t.seller)} · ${esc(t.weight)} · ${money(t.total)}${t.pickup ? ` · Pickup ${esc(new Date(t.pickup).toLocaleString("en-GB", { timeZone: "Asia/Jakarta" }))} WIB` : ""}${t.quality ? ` · Quality: ${esc(t.quality)}` : ""}</p>${image(t.handoverPhoto, "Handover photo")}${image(t.proof, "Transfer proof")}${actions.join("<hr>") || "<p>Waiting for the other party.</p>"}`);
+}
+
+async function send(url, body, message) {
+  if (!(await api(url, body))) return;
+  await loadState();
+  closeModal();
+  render();
+  toast(message);
+}
+
+function matchPanel() {
+  const open = state.demands.filter((d) => d.buyer === currentUser().name && d.status === "Open");
+  const rows = open.map((d) => {
+    const list = (state.matches[d.id] || []).map((match) => {
+      const m = state.materials.find((x) => x.id === match.listingId);
+      if (!m) return "";
+      const invited = state.invites.some((i) => i.demandId === d.id && i.sellerId === match.sellerId);
+      return `<div class="match-row"><span class="match-score">${match.score}%</span><div class="match-info"><strong>${esc(m.seller)}</strong><small>${esc(m.item)} · ${m.amount} ${esc(m.unit)} · ${money(m.price)} · ${esc(m.location)}${match.km ? ` (~${match.km} km)` : ""}</small></div><div class="row-actions"><button class="btn btn-outline btn-small" data-action="invite" data-id="${esc(d.id)}" data-seller="${esc(match.sellerId)}" ${invited ? "disabled" : ""}>${invited ? "Invited" : "Invite"}</button><button class="btn btn-small" data-action="offer-listing" data-id="${esc(m.id)}">Send offer</button></div></div>`;
+    }).join("");
+    return `<div class="match-block"><div class="match-head"><strong>${esc(d.title)}</strong>${list ? `<button class="btn btn-soft btn-small" data-action="explain" data-id="${esc(d.id)}">✦ Explain with AI</button>` : ""}</div>${list || `<p class="form-hint">No match yet. Try a wider radius, a higher price or a later deadline.</p>`}</div>`;
+  });
+  return rows.length ? `<section class="panel"><div class="panel-head"><div><div class="panel-title">Recommended sellers</div><div class="panel-subtitle">Ranked by material, quantity, price and distance</div></div></div>${rows.join("")}</section>` : "";
+}
+
+async function explainMatch(id) {
+  openModal(`<div class="modal-kicker">AI recommendation</div><h2 id="modal-title">Looking at your sellers…</h2>`);
+  const result = await api(`/api/demands/${id}/explain`);
+  if (!result) return closeModal();
+  openModal(`<div class="modal-kicker">${result.mode === "gemini" ? "Gemini" : "EcoMarket ranking"}</div><h2 id="modal-title">Recommendation</h2><p class="modal-intro" style="white-space:pre-line">${esc(result.text)}</p>`);
+}
+
+// Repeat clicks on the same action are ignored until the first one finishes.
+const pending = new Set();
+async function api(url, body) {
+  const key = url + JSON.stringify(body || {});
+  if (pending.has(key)) return null;
+  pending.add(key);
+  try {
+    const response = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+    const result = await response.json();
+    if (!response.ok) { toast(result.error || "Request failed.", "warning"); return null; }
+    return result;
+  } catch {
+    toast("Could not connect to server.", "warning");
+    return null;
+  } finally {
+    pending.delete(key);
+  }
+}
+
+async function loadState() {
+  try {
+    const response = await fetch("/api/state");
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error);
+    for (const key of ["users", "materials", "demands", "offers", "transactions", "payments", "disputes", "notifications", "invites"]) state[key] = result[key] || [];
+    state.matches = result.matches || {};
+    state.feePercent = result.feePercent || 0;
+    state.currentUserId = result.currentUserId;
+    const user = state.users.find((u) => u.id === result.currentUserId);
+    state.userName = user?.name || "";
+    if (user) state.activeRole = user.role;
+    return user || null;
+  } catch (error) {
+    toast(error.message || "Could not load server data.", "warning");
+    return null;
+  }
+}
+
+function pageFor(user) {
+  if (!user) return "home";
+  if (user.status === "Rejected" || user.status === "Pending verification") return "verification-status";
+  return isApprovedUser(user) ? "overview" : "verification-status";
 }
 
 function esc(value) {
@@ -97,7 +178,7 @@ function userByRole(role) {
 }
 
 function currentUser() {
-  return state.users.find((u) => u.name === state.userName) || userByRole(state.activeRole);
+  return state.users.find((u) => u.id === state.currentUserId) || { name: "", email: "", role: state.activeRole, status: "", location: "" };
 }
 
 function isApprovedUser(user = currentUser()) {
@@ -121,9 +202,9 @@ function hazardBadge(category) {
 function categoryDefaultPhoto(category, item) {
   const label = encodeURIComponent(item || category || "Material");
   const isHaz = MAT.isHazardous(category);
-  const bg = isHaz ? "%23fff1eb" : "%23cee5d6";
-  const accent = isHaz ? "%23b94f43" : "%23307b8e";
-  return `data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='320' height='200' viewBox='0 0 320 200'%3E%3Crect width='320' height='200' rx='16' fill='${bg}'/%3E%3Ccircle cx='160' cy='86' r='34' fill='${accent}' opacity='.2'/%3E%3Ctext x='160' y='94' text-anchor='middle' font-family='sans-serif' font-size='28' fill='${accent}'%3E♻%3C/text%3E%3Ctext x='160' y='156' text-anchor='middle' font-family='sans-serif' font-size='14' font-weight='700' fill='%23103a57'%3E${label}%3C/text%3E%3C/svg%3E`;
+  const bg = isHaz ? "%23fff1eb" : "%23d5f5e6";
+  const accent = isHaz ? "%23b94f43" : "%230b7a55";
+  return `data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='320' height='200' viewBox='0 0 320 200'%3E%3Crect width='320' height='200' rx='16' fill='${bg}'/%3E%3Ccircle cx='160' cy='86' r='34' fill='${accent}' opacity='.2'/%3E%3Ctext x='160' y='94' text-anchor='middle' font-family='sans-serif' font-size='28' fill='${accent}'%3E♻%3C/text%3E%3Ctext x='160' y='156' text-anchor='middle' font-family='sans-serif' font-size='14' font-weight='700' fill='%230c3426'%3E${label}%3C/text%3E%3C/svg%3E`;
 }
 
 function totalRecycledKg() {
@@ -133,26 +214,35 @@ function totalRecycledKg() {
 }
 
 /* Public Landing & Verification Pages */
+function publicMarket() {
+  const listings = state.materials.slice(0, 6);
+  const demands = state.demands.filter((d) => d.status === "Open").slice(0, 6);
+  return `<section class="public-section" id="market"><div class="section-heading"><div class="eyebrow">Open Marketplace</div><h2>Browse freely. Verification unlocks trading.</h2></div>
+    <h3>Waste listings</h3><div class="listings-grid">${listings.map((m) => listingCardHtml(m, "public")).join("") || `<div class="empty-state">No listings yet.</div>`}</div>
+    <h3 style="margin-top:28px">Open demands</h3><div class="steps">${demands.map((d) => `<article class="step-card"><h3>${esc(d.title)}</h3><p>${esc(d.item)} · needs ${d.amount - d.collected} ${esc(d.unit)} · ${money(d.price)} · ${esc(d.location)} · due ${esc(d.deadline)}</p></article>`).join("") || `<p class="form-hint">No open demands yet.</p>`}</div></section>`;
+}
+
 function publicPage() {
   const totalKg = totalRecycledKg();
   return `<header class="topnav">
     ${brand()}
-    <nav class="nav-links"><a href="#how">How it works</a><a href="#materials">Materials</a><a href="#impact">Impact</a></nav>
-    <div class="nav-actions"><button class="btn btn-outline" data-page="login">Sign in</button><button class="btn" data-page="register">Get started <span>↗</span></button></div>
+    <nav class="nav-links"><a href="#market">Marketplace</a><a href="#how">How it works</a><a href="#materials">Materials</a><a href="#impact">Impact</a></nav>
+    <div class="nav-actions">${state.currentUserId ? `<button class="btn" data-action="check-status">My account</button>` : `<button class="btn btn-outline" data-page="login">Sign in</button><button class="btn" data-page="register">Get started <span>↗</span></button>`}</div>
   </header>
   <main>
     <section class="hero"><div class="hero-inner">
       <div class="hero-copy"><div class="eyebrow">Circular Waste &amp; Recycling Marketplace</div>
         <h1>Turn waste into <em>opportunity.</em></h1>
         <p>Sellers list sorted waste and used items, buyers post material demands, and government admins verify partners and monitor recycling impact.</p>
-        <div class="hero-buttons"><button class="btn" data-page="register">Create account <span>→</span></button><button class="btn btn-outline" data-page="login">Sign in with demo account</button></div>
-        <div class="hero-trust"><div class="avatars"><span class="avatar-dot">NP</span><span class="avatar-dot">SD</span><span class="avatar-dot">BS</span><span class="avatar-dot">+</span></div><span>Verified buyers, sellers &amp; government oversight</span></div>
+        <div class="hero-buttons"><button class="btn" data-page="register">Create account <span>→</span></button><button class="btn btn-outline" data-page="login">Sign in</button></div>
+        <div class="hero-trust"><div class="avatars"><span class="avatar-dot">♻</span><span class="avatar-dot">✓</span></div><span>Verified buyers, sellers &amp; government oversight</span></div>
       </div>
       <div class="hero-visual" aria-label="EcoMarket illustration"><div class="hero-art"><div class="sun"></div><div class="hill one"></div><div class="hill two"></div><div class="plant"><i class="stem"></i><i class="leaf l1"></i><i class="leaf l2"></i><i class="leaf l3"></i></div></div>
-        <div class="art-card top"><span class="art-icon">♻</span><span><strong>${totalKg.toLocaleString("en-US")} kg</strong>recycled in demo deals</span></div>
+        <div class="art-card top"><span class="art-icon">♻</span><span><strong>${totalKg.toLocaleString("en-US")} kg</strong>recycled in completed deals</span></div>
         <div class="art-card bottom"><span class="art-icon">✓</span><span><strong>12 Categories</strong>kg &amp; piece trading</span></div>
       </div>
     </div></section>
+    ${publicMarket()}
     <section class="public-section" id="how"><div class="section-heading"><div class="eyebrow">Transparent Workflow</div><h2>One connected flow from listing to payout.</h2><p>Every trade follows verified steps so buyers, sellers, and regulators can trust each kilogram.</p></div>
       <div class="steps">
         <article class="step-card"><div class="step-number">01 — REGISTER &amp; VERIFY</div><div class="step-icon">♙</div><h3>Admin-approved accounts</h3><p>Buyers and sellers register and wait for government approval before posting demands, listings, or offers.</p></article>
@@ -163,19 +253,18 @@ function publicPage() {
     <section class="public-section" id="materials" style="background:#fff;border-top:1px solid #e9f0ec;"><div class="section-heading"><div class="eyebrow">Supported Materials</div><h2>12 waste &amp; reusable categories.</h2><p>Trade by kilogram or piece, with automatic hazardous safety warnings for batteries.</p></div>
       <div class="steps">${MAT.CATEGORIES.slice(0, 6).map((c) => `<article class="step-card"><h3>${esc(c.name)} ${hazardBadge(c.name)}</h3><p>${c.items.length ? esc(c.items.join(", ")) : "Custom item name"}</p></article>`).join("")}</div>
     </section>
-    <section class="impact" id="impact"><div class="impact-inner"><div class="impact-title"><div class="eyebrow">Government Oversight</div><h2>Circularity backed by real data.</h2></div><div class="impact-stat"><strong>${totalKg.toLocaleString("en-US")} kg</strong><span>Verified recycled weight</span></div><div class="impact-stat"><strong>${state.users.length}</strong><span>Registered accounts</span></div><div class="impact-stat"><strong>${state.transactions.filter((t) => t.status === "Completed").length}</strong><span>Completed deals</span></div></div></section>
+    <section class="impact" id="impact"><div class="impact-inner"><div class="impact-title"><div class="eyebrow">Government Oversight</div><h2>Circularity backed by real data.</h2></div><div class="impact-stat"><strong>${totalKg.toLocaleString("en-US")} kg</strong><span>Verified recycled weight</span></div><div class="impact-stat"><strong>2</strong><span>Service areas: Cikarang &amp; Bekasi</span></div><div class="impact-stat"><strong>${state.transactions.filter((t) => t.status === "Completed").length}</strong><span>Completed deals</span></div></div></section>
   </main>
   <footer class="footer"><div class="footer-inner">${brand()}<span>© 2026 EcoMarket — Waste &amp; Recycling Marketplace</span><nav class="footer-links"><a href="#how">How it works</a><a href="#materials">Materials</a><a href="#" data-page="login">Sign in</a></nav></div></footer>`;
 }
 
 function verificationStatusPage() {
   const user = currentUser();
-  const verified = isApprovedUser(user);
-  return `<header class="topnav">${brand()}<div class="nav-actions"><button class="btn btn-outline" data-action="switch-user">Switch demo user</button><button class="btn" data-page="login">Sign in</button></div></header>
-    <main class="status-page"><div class="status-page-inner"><div class="eyebrow">Account Approval</div><h1>Your account is ${verified ? "approved." : "pending approval."}</h1><p class="status-page-copy">Hi ${esc(user.name)}, government admins review every buyer and seller account before trading begins.</p>
-      <div class="verification-card"><div class="verification-symbol">${verified ? "✓" : "◷"}</div><div><h3>${esc(user.status)}</h3><p>${verified ? "You can now access your dashboard and start trading." : `Your registration (${esc(user.email)}) is waiting for government admin approval.`}</p></div></div>
-      <div class="status-steps"><div class="status-step done"><span>1</span><strong>Registered</strong></div><i></i><div class="status-step ${verified ? "done" : "current"}"><span>${verified ? "✓" : "2"}</span><strong>Admin approval</strong></div><i></i><div class="status-step ${verified ? "current" : ""}"><span>3</span><strong>Start trading</strong></div></div>
-      <div class="status-actions"><button class="btn btn-outline" data-action="switch-user">⇄ Switch demo user</button>${verified ? `<button class="btn" data-page="overview">Open dashboard →</button>` : ""}</div>
+  const rejected = user.status === "Rejected";
+  return `<header class="topnav">${brand()}<div class="nav-actions"><button class="btn btn-outline" data-action="logout">Log out</button></div></header>
+    <main class="status-page"><div class="status-page-inner"><div class="eyebrow">Account Approval</div><h1>Your account is ${rejected ? "not approved yet." : "pending approval."}</h1><p class="status-page-copy">Hi ${esc(user.name)}, government admins review every buyer and seller account before trading begins.</p>
+      <div class="verification-card"><div class="verification-symbol">${rejected ? "×" : "◷"}</div><div><h3>${esc(user.status)}</h3><p>${rejected ? `Reason: ${esc(user.rejectionReason)}` : `Your registration (${esc(user.email)}) is waiting for admin approval.`}</p></div></div>
+      ${rejected ? `<form data-form="resubmit" class="verification-card"><input class="form-control" name="name" value="${esc(user.name)}" required aria-label="Full name"><select class="form-control" name="location" aria-label="Area"><option>Cikarang</option><option ${user.location === "Bekasi" ? "selected" : ""}>Bekasi</option></select><button class="btn" type="submit">Fix and resubmit</button></form>` : `<div class="status-actions"><button class="btn" data-action="check-status">Check status</button><button class="btn btn-outline" data-page="home">Browse marketplace</button></div>`}
     </div></main>`;
 }
 
@@ -204,7 +293,8 @@ const navByRole = {
     ["users", "♙", "Users"],
     ["transactions", "▱", "Transactions"],
     ["disputes", "⚑", "Disputes"],
-    ["reports", "▥", "Analytics & CSV"]
+    ["reports", "▥", "Analytics & CSV"],
+    ["settings", "⚙", "Fee settings"]
   ]
 };
 
@@ -214,7 +304,7 @@ const pageMeta = {
   demands: ["My demands", "Create material demands and track fulfillment."],
   offers: ["Offers", "Accept, reject, or counteroffer (up to 3 rounds)."],
   transactions: ["Deals & history", "Follow deals from offer acceptance through completion."],
-  payments: ["Payments", "Simulated payment records and methods."],
+  payments: ["Payments", "Bank transfer records."],
   inventory: ["My listings", "Add waste or used item listings with photos and conditions."],
   browse: ["Buyer demands", "Browse open buyer demands and send offers."],
   myoffers: ["Offers", "Manage your sent offers and incoming buyer offers (max 3 rounds)."],
@@ -223,7 +313,8 @@ const pageMeta = {
   "listings-admin": ["Listings moderation", "Review marketplace listings and remove inappropriate items."],
   users: ["Users", "Inspect all registered buyers, sellers, and admins."],
   disputes: ["Disputes", "Mediate and resolve transaction disputes."],
-  reports: ["Analytics & CSV", "Recycling breakdown by category, location, and month."]
+  reports: ["Analytics & CSV", "Recycling breakdown by category, location, and month."],
+  settings: ["Fee settings", "Government service fee."]
 };
 
 function appShell() {
@@ -252,12 +343,12 @@ function appShell() {
         </div>
         <div class="topbar-right">
           ${showAi ? `<button class="ai-top-btn" data-action="toggle-ai">✦ <span class="ai-label">AI Assistant</span></button>` : ""}
-          <button class="icon-btn notification" data-action="notifications" aria-label="Notifications">🔔</button>
+          <button class="icon-btn notification" data-action="notifications" aria-label="Notifications">🔔${state.notifications.some((n) => n.unread) ? `<i class="dot"></i>` : ""}</button>
           <div class="profile">
             <div class="profile-avatar">${esc(shortName(user.name))}</div>
             <div><div class="profile-name">${esc(user.name)}</div><div class="profile-role">${roleTitle(role)}</div></div>
           </div>
-          <button class="switch-btn" data-action="switch-user">⇄ Switch user</button>
+          <button class="switch-btn" data-action="logout">Log out</button>
         </div>
       </header>
       <main class="main-content">${renderPage()}</main>
@@ -302,7 +393,7 @@ function aiWidgetHtml(role) {
 function buyerOverview() {
   const me = currentUser().name;
   const myDemands = state.demands.filter((d) => d.buyer === me);
-  const openDemands = myDemands.filter((d) => !["Completed", "Cancelled"].includes(d.status));
+  const openDemands = myDemands.filter((d) => d.status === "Open");
   const waitingOffers = state.offers.filter((o) => o.buyer === me && o.status === "Waiting");
   const myDeals = state.transactions.filter((t) => t.buyer === me);
   const activeDeals = myDeals.filter((t) => !["Completed", "Cancelled"].includes(t.status));
@@ -322,7 +413,7 @@ function buyerOverview() {
   <div class="content-grid">
     <section class="panel">
       <div class="panel-head"><div><div class="panel-title">Your open demands</div><div class="panel-subtitle">Track fulfillment and incoming offers</div></div><button class="text-link" data-page="demands">All demands →</button></div>
-      ${demandTable(myDemands.slice(0, 4), "buyer")}
+      ${demandTable(openDemands.slice(0, 4), "buyer")}
     </section>
     ${activityPanel()}
   </div>
@@ -355,7 +446,7 @@ function sellerOverview() {
   <div class="content-grid">
     <section class="panel">
       <div class="panel-head"><div><div class="panel-title">Open buyer demands</div><div class="panel-subtitle">Send an offer to verified buyers</div></div><button class="text-link" data-page="browse">All demands →</button></div>
-      ${demandTable(state.demands.filter((d) => !["Completed", "Cancelled"].includes(d.status)).slice(0, 4), "browse")}
+      ${demandTable(state.demands.filter((d) => d.status === "Open").slice(0, 4), "browse")}
     </section>
     ${activityPanel()}
   </div>`;
@@ -450,11 +541,11 @@ function demandTable(rows, context) {
     const item = d.item || d.title;
     const unit = d.unit || "kg";
     return `<tr>
-      <td><div class="item-cell"><span class="item-thumb">♻</span><div><div>${esc(d.title)}</div><small style="color:var(--muted);font-weight:500">${esc(d.id)} · ${esc(d.buyer)}</small></div></div></td>
+      <td><div class="item-cell"><span class="item-thumb">♻</span><div><div>${esc(d.title)}</div><small style="color:var(--muted);font-weight:500">${esc(d.id.slice(0, 8))} · ${esc(d.buyer)}</small></div></div></td>
       <td>${esc(cat)}<br><small style="color:var(--muted)">${esc(item)}</small> ${hazardBadge(cat)}</td>
       <td>${esc(d.amount)} ${esc(unit)}</td>
       <td>${money(d.price)} / ${esc(unit)}</td>
-      <td>${context === "buyer" ? `${d.collected || 0} / ${d.amount} ${esc(unit)}` : esc(d.location)}<br><small style="color:var(--muted)">Due: ${esc(d.deadline || d.date)}</small></td>
+      <td>${context === "buyer" ? `${d.collected || 0} / ${d.amount} ${esc(unit)} (${Math.round(((d.collected || 0) / d.amount) * 100)}%)<div class="progress"><i style="width:${Math.min(100, ((d.collected || 0) / d.amount) * 100)}%"></i></div>` : esc(d.location)}<br><small style="color:var(--muted)">Due: ${esc(d.deadline || d.date)}</small></td>
       <td>${badge(d.status)}</td>
       <td><div class="row-actions">${context === "browse" ? `<button class="btn btn-small" data-action="send-offer" data-id="${esc(d.id)}">Send offer</button>` : `<button class="text-link" data-action="demand-detail" data-id="${esc(d.id)}">Details</button>`}</div></td>
     </tr>`;
@@ -469,7 +560,7 @@ function offersTable(rows, viewerRole) {
     const myTurn = o.status === "Waiting" && o.lastBy !== viewerRole;
     const canCounter = myTurn && o.rounds < 3;
     return `<tr>
-      <td><div class="item-cell"><span class="item-thumb">⇄</span><div><div>${esc(o.material)}</div><small style="color:var(--muted);font-weight:500">${esc(o.id)}${o.listingId ? ` · Listing ${esc(o.listingId)}` : ` · Demand ${esc(o.demandId)}`}</small></div></div></td>
+      <td><div class="item-cell"><span class="item-thumb">⇄</span><div><div>${esc(o.material)}</div><small style="color:var(--muted);font-weight:500">${esc(o.id.slice(0, 8))}</small></div></div></td>
       <td>${esc(counterparty)}</td>
       <td>${esc(o.quantity)} ${esc(unit)}</td>
       <td>${money(o.price)} / ${esc(unit)}</td>
@@ -487,7 +578,7 @@ function transactionTable(rows, context) {
     const qtyDisplay = t.weight || `${t.quantity || 0} ${unit}`;
     const party = context === "admin" ? `${esc(t.buyer)} → ${esc(t.seller)}` : esc(context === "seller" ? t.buyer : t.seller);
     return `<tr>
-      <td><strong>${esc(t.id)}</strong><br><small style="color:var(--muted)">${esc(t.date)}</small></td>
+      <td><strong>${esc(t.id.slice(0, 8))}</strong><br><small style="color:var(--muted)">${esc(t.date)}</small></td>
       <td>${esc(t.title || t.item)} ${hazardBadge(t.category)}<br><small style="color:var(--muted)">${esc(t.category || "")} · ${esc(t.location || "")}</small></td>
       <td>${party}</td>
       <td>${esc(qtyDisplay)}</td>
@@ -531,7 +622,7 @@ function demandsPage() {
       <div><div class="panel-title">Demand list</div><div class="panel-subtitle">Sellers can browse open demands and send offers</div></div>
       <div class="toolbar">
         <input class="search-input" data-search="demands" placeholder="Search demands...">
-        <select class="filter-select" data-filter="demands"><option value="All">All statuses</option><option>Open</option><option>In progress</option><option>Completed</option></select>
+        <select class="filter-select" data-filter="demands"><option value="All">All statuses</option><option>Open</option><option>Completed</option><option>Closed partial</option><option>Cancelled</option></select>
       </div>
     </div>
     <div id="demand-list">${demandTable(rows, "buyer")}</div>
@@ -571,16 +662,15 @@ function transactionsPage() {
 function paymentsPage() {
   const me = currentUser().name;
   const myPayments = state.payments.filter((p) => !p.buyer || p.buyer === me);
-  return `${heading("Payments", "Simulated payment history and saved methods.", `<button class="btn btn-outline" data-action="payment-method">＋ Add method</button>`)}
+  return `${heading("Payments", "Bank transfers you made, including the government fee.")}
   <div class="cards-grid">
     ${statCard("Total paid", money(myPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0)), "all payments", "◇")}
     ${statCard("Completed", myPayments.filter((p) => p.status === "Completed").length, "confirmed by seller", "✓")}
     ${statCard("Pending", myPayments.filter((p) => p.status !== "Completed").length, "awaiting seller confirmation", "◷")}
-    ${statCard("Saved methods", state.paymentMethods.length, "simulated methods", "▤")}
   </div>
   <section class="panel">
     <div class="panel-head"><div><div class="panel-title">Payment history</div></div></div>
-    ${myPayments.length ? `<div class="table-wrap"><table><thead><tr><th>Payment ID</th><th>Deal</th><th>Date</th><th>Method</th><th>Amount</th><th>Status</th></tr></thead><tbody>${myPayments.map((p) => `<tr><td><strong>${esc(p.id)}</strong></td><td>${esc(p.transactionId)}</td><td>${esc(p.date)}</td><td>${esc(p.method)}</td><td>${money(p.amount)}</td><td>${badge(p.status)}</td></tr>`).join("")}</tbody></table></div>` : `<div class="empty-state">No payment records yet.</div>`}
+    ${myPayments.length ? `<div class="table-wrap"><table><thead><tr><th>Payment ID</th><th>Deal</th><th>Date</th><th>Method</th><th>Amount</th><th>Status</th></tr></thead><tbody>${myPayments.map((p) => `<tr><td><strong>${esc(p.id.slice(0, 8))}</strong></td><td>${esc(p.transactionId.slice(0, 8))}</td><td>${esc(p.date)}</td><td>${esc(p.method)}</td><td>${money(p.amount)}</td><td>${badge(p.status)}</td></tr>`).join("")}</tbody></table></div>` : `<div class="empty-state">No payment records yet.</div>`}
   </section>`;
 }
 
@@ -595,9 +685,10 @@ function inventoryPage() {
 }
 
 function browsePage() {
-  const openDemands = state.demands.filter((d) => !["Completed", "Cancelled"].includes(d.status));
+  const openDemands = state.demands.filter((d) => d.status === "Open");
   const locations = [...new Set(openDemands.map((d) => d.location).filter(Boolean))];
   return `${heading("Browse buyer demands", "Find active demands and send offers.", `<button class="btn btn-outline" data-action="upload-waste">＋ Add listing</button>`)}
+  ${state.invites.length ? `<section class="panel" style="margin-bottom:16px"><div class="panel-head"><div><div class="panel-title">Invitations from buyers</div></div></div>${demandTable(openDemands.filter((d) => state.invites.some((i) => i.demandId === d.id)), "browse")}</section>` : ""}
   <section class="panel">
     <div class="panel-head">
       <div><div class="panel-title">Open buyer demands</div><div class="panel-subtitle">Filter by category, location, or keyword</div></div>
@@ -624,7 +715,7 @@ function myOffersPage() {
 function earningsPage() {
   const me = currentUser().name;
   const completed = state.transactions.filter((t) => t.seller === me && t.status === "Completed");
-  const pendingPay = state.transactions.filter((t) => t.seller === me && t.status === "Awaiting seller confirmation");
+  const pendingPay = state.transactions.filter((t) => t.seller === me && t.status === "Payment sent");
   return `${heading("Earnings", "Sales revenue from completed deals.")}
   <div class="cards-grid">
     ${statCard("Total earnings", money(completed.reduce((s, t) => s + (Number(t.total) || 0), 0)), "completed deals", "◇")}
@@ -666,7 +757,7 @@ function usersPage() {
       <div><div class="panel-title">All registered users</div><div class="panel-subtitle">${state.users.length} accounts</div></div>
       <div class="toolbar"><input class="search-input" data-search="users" placeholder="Search name, email, location..."></div>
     </div>
-    <div class="table-wrap"><table><thead><tr><th>User</th><th>Role</th><th>Email</th><th>Location</th><th>Status</th><th>Actions</th></tr></thead><tbody>${state.users.map((u) => `<tr><td><div class="item-cell"><span class="profile-avatar">${esc(shortName(u.name))}</span>${esc(u.name)}</div></td><td>${roleTitle(u.role)}</td><td>${esc(u.email)}</td><td>${esc(u.location)}</td><td>${badge(u.status)}</td><td><div class="row-actions"><button class="text-link" data-action="user-detail" data-id="${u.id}">Details</button>${u.status === "Pending verification" ? `<button class="btn btn-small" data-action="verify-user" data-id="${u.id}">Approve</button>` : ""}</div></td></tr>`).join("")}</tbody></table></div>
+    <div class="table-wrap"><table><thead><tr><th>User</th><th>Role</th><th>Email</th><th>Location</th><th>Status</th><th>Actions</th></tr></thead><tbody>${state.users.map((u) => `<tr><td><div class="item-cell"><span class="profile-avatar">${esc(shortName(u.name))}</span>${esc(u.name)}</div></td><td>${roleTitle(u.role)}</td><td>${esc(u.email)}</td><td>${esc(u.location)}</td><td>${badge(u.status)}</td><td><div class="row-actions"><button class="text-link" data-action="user-detail" data-id="${u.id}">Details</button>${u.status === "Pending verification" ? `<button class="btn btn-small" data-action="verify-user" data-id="${u.id}">Approve</button><button class="text-link" data-action="reject-user" data-id="${u.id}">Reject</button>` : ""}</div></td></tr>`).join("")}</tbody></table></div>
   </section>`;
 }
 
@@ -682,7 +773,7 @@ function disputesPage() {
     <div class="panel-head"><div><div class="panel-title">Dispute cases</div></div></div>
     ${state.disputes.length ? state.disputes.map((d) => `<div class="dispute-box">
       <div>
-        <strong>${esc(d.id)} · Deal ${esc(d.transactionId)}</strong>
+        <strong>${esc(d.id.slice(0, 8))} · Deal ${esc(d.transactionId.slice(0, 8))}</strong>
         <small>Filed by ${esc(d.filedBy)} — ${esc(d.reason)}</small>
         ${d.resolution ? `<small style="color:var(--green)">Resolution: ${esc(d.resolution)}</small>` : ""}
       </div>
@@ -695,7 +786,7 @@ function disputesPage() {
 }
 
 function computeAnalytics() {
-  const valid = state.transactions.filter((t) => t.status !== "Cancelled");
+  const valid = state.transactions.filter((t) => t.status === "Completed");
   const byCategory = {};
   const byLocation = {};
   const byMonth = {};
@@ -768,7 +859,15 @@ function reportsPage() {
   </section>`;
 }
 
+function settingsPage() {
+  const collected = state.payments.filter((p) => p.status === "Completed").reduce((sum, p) => sum + (p.fee || 0), 0);
+  return `${heading("Fee settings", "The buyer pays this fee on top of the price. Changes apply to new deals only.")}
+  <div class="cards-grid">${statCard("Current fee", `${state.feePercent}%`, "of each deal", "⚙")}${statCard("Fee from completed deals", money(collected), "government revenue", "◇")}</div>
+  <section class="panel"><form data-form="settings" class="extend-row"><div class="field"><label>Fee (%)</label><input class="form-control" name="feePercent" type="number" min="0" max="20" step="0.1" value="${state.feePercent}" required></div><button class="btn" type="submit">Save</button></form></section>`;
+}
+
 function renderPage() {
+  if (state.page === "demands" && state.activeRole === "buyer") return demandsPage() + matchPanel();
   const p = state.page;
   if (p === "overview") return overviewPage();
   if (p === "listings") return buyerListingsPage();
@@ -785,6 +884,7 @@ function renderPage() {
   if (p === "users") return usersPage();
   if (p === "disputes") return disputesPage();
   if (p === "reports") return reportsPage();
+  if (p === "settings") return settingsPage();
   return overviewPage();
 }
 
@@ -802,28 +902,23 @@ function render() {
 }
 
 function setPage(page) {
+  // Signed-out visitors only see public pages; unapproved users only their status page.
+  if (!["home", "register", "login"].includes(page)) {
+    const user = state.users.find((u) => u.id === state.currentUserId);
+    if (!user) page = "login";
+    else if (!isApprovedUser(user)) page = "verification-status";
+  }
   mobileSidebarOpen = false;
   state.page = page;
+  if (page === "home") return render();
   if (["home", "register", "login", "verification-status"].includes(page)) {
     render();
     if (page === "register") openForm("register");
     if (page === "login") openForm("login");
     return;
   }
-  const buyerPages = ["listings", "demands", "offers", "payments"];
-  const sellerPages = ["inventory", "browse", "myoffers", "earnings"];
-  const adminPages = ["verification", "listings-admin", "users", "disputes", "reports"];
-  if (buyerPages.includes(page) && state.activeRole !== "buyer") {
-    state.activeRole = "buyer";
-    state.userName = userByRole("buyer").name;
-  } else if (sellerPages.includes(page) && state.activeRole !== "seller") {
-    state.activeRole = "seller";
-    state.userName = userByRole("seller").name;
-  } else if (adminPages.includes(page) && state.activeRole !== "admin") {
-    state.activeRole = "admin";
-    state.userName = userByRole("admin").name;
-  }
-  saveState();
+  const rolePages = { buyer: ["listings", "demands", "offers", "payments"], seller: ["inventory", "browse", "myoffers", "earnings"], admin: ["verification", "listings-admin", "users", "disputes", "reports", "settings"] };
+  if (Object.entries(rolePages).some(([role, pages]) => role !== state.activeRole && pages.includes(page))) state.page = "overview";
   render();
 }
 
@@ -919,7 +1014,7 @@ function workflowSteps(status) {
     "Completed": 6
   };
   const active = map[status] || 0;
-  return `<div class="activity-list">${steps.map((step, i) => `<div class="activity-item"><span class="activity-icon" style="${i < active ? "background:#eaf3eb;color:#366b2b" : ""}">${i < active ? "✓" : i + 1}</span><div class="activity-copy"><strong>${step}</strong><small>${i < active ? "Done" : i === active ? (status === "Disputed" ? "Paused (Disputed)" : "Next step") : "Pending"}</small></div></div>`).join("")}</div>`;
+  return `<div class="activity-list">${steps.map((step, i) => `<div class="activity-item"><span class="activity-icon" style="${i < active ? "background:#eaf3eb;color:#0b7a55" : ""}">${i < active ? "✓" : i + 1}</span><div class="activity-copy"><strong>${step}</strong><small>${i < active ? "Done" : i === active ? (status === "Disputed" ? "Paused (Disputed)" : "Next step") : "Pending"}</small></div></div>`).join("")}</div>`;
 }
 
 function openForm(type, id) {
@@ -930,19 +1025,17 @@ function openForm(type, id) {
       `<div class="field full"><label>Account role</label><div class="radio-cards"><label class="radio-card"><input type="radio" name="role" value="buyer" checked> ♙ Buyer</label><label class="radio-card"><input type="radio" name="role" value="seller"> ♻ Seller</label></div></div>
        <div class="field"><label>Full name / Business</label><input class="form-control" name="name" required placeholder="e.g. Nadia Putri"></div>
        <div class="field"><label>Email</label><input class="form-control" name="email" type="email" required placeholder="name@email.com"></div>
-       <div class="field"><label>City / Location</label><input class="form-control" name="location" required placeholder="e.g. Bandung"></div>
-       <div class="field"><label>Password</label><input class="form-control" name="password" type="password" required minlength="6" placeholder="Min 6 characters"></div>`,
+       <div class="field"><label>City / Location</label><select class="form-control" name="location"><option>Cikarang</option><option>Bekasi</option></select></div>
+       <div class="field"><label>Password</label><input class="form-control" name="password" type="password" required minlength="8" placeholder="Min 8 characters"></div>`,
       "Register",
       "register"
     );
   } else if (type === "login") {
-    const demoOptions = state.users.map((u) => `<option value="${esc(u.email)}">${esc(roleTitle(u.role))} — ${esc(u.name)} (${esc(u.status)})</option>`).join("");
     modalForm(
       "Sign in to EcoMarket",
-      "Choose a demo account or type any registered email. Demo password is ecomarket.",
-      `<div class="field full"><label>Demo quick-select</label><select class="form-control" data-demo-select><option value="">— Custom email —</option>${demoOptions}</select></div>
-       <div class="field full"><label>Email</label><input class="form-control" name="email" data-login-email type="email" value="${esc(userByRole("buyer").email)}" required></div>
-       <div class="field full"><label>Password</label><input class="form-control" name="password" type="password" value="ecomarket" required></div>`,
+      "Use the email and password you registered with.",
+      `<div class="field full"><label>Email</label><input class="form-control" name="email" type="email" autocomplete="email" required></div>
+       <div class="field full"><label>Password</label><input class="form-control" name="password" type="password" autocomplete="current-password" required></div>`,
       "Sign in",
       "login"
     );
@@ -955,7 +1048,8 @@ function openForm(type, id) {
        <div class="field"><label>Unit</label><select class="form-control" name="unit"><option value="kg">kg</option><option value="piece">piece</option></select></div>
        <div class="field"><label>Quantity needed</label><input class="form-control" name="amount" type="number" min="1" required placeholder="100"></div>
        <div class="field"><label>Target price / unit (IDR)</label><input class="form-control" name="price" type="number" min="1" required placeholder="4500"></div>
-       <div class="field"><label>Location</label><input class="form-control" name="location" required value="${esc(currentUser().location || "Bandung")}"></div>
+       <div class="field"><label>Location</label><select class="form-control" name="location"><option>Cikarang</option><option ${currentUser().location === "Bekasi" ? "selected" : ""}>Bekasi</option></select></div>
+       <div class="field"><label>Search radius</label><select class="form-control" name="radius"><option value="25">25 km (Cikarang + Bekasi)</option><option value="15">15 km (same area only)</option></select></div>
        <div class="field"><label>Deadline</label><input class="form-control" name="deadline" type="date" required></div>
        <div class="field full"><label>Notes (optional)</label><textarea class="form-control" name="note" placeholder="Quality or packaging requirements..."></textarea></div>`,
       "Publish demand",
@@ -972,8 +1066,8 @@ function openForm(type, id) {
        <div class="field"><label>Quantity</label><input class="form-control" name="amount" type="number" min="1" required placeholder="50"></div>
        <div class="field"><label>Unit</label><select class="form-control" name="unit"><option value="kg">kg</option><option value="piece">piece</option></select></div>
        <div class="field"><label>Price / unit (IDR)</label><input class="form-control" name="price" type="number" min="1" required placeholder="4200"></div>
-       <div class="field"><label>Location</label><input class="form-control" name="location" required value="${esc(currentUser().location || "Bandung")}"></div>
-       <div class="field full"><label>Photo (optional)</label><input class="form-control" type="file" accept="image/*" data-photo-input><img class="photo-preview" id="photo-preview" alt="Listing preview"></div>
+       <div class="field"><label>Location</label><select class="form-control" name="location"><option>Cikarang</option><option ${currentUser().location === "Bekasi" ? "selected" : ""}>Bekasi</option></select></div>
+       <div class="field full"><label>Photo (required)</label><input class="form-control" type="file" accept="image/jpeg,image/png" data-photo-input><img class="photo-preview" id="photo-preview" alt="Listing preview"></div>
        <div class="field full"><label>Description</label><textarea class="form-control" name="note" placeholder="Describe condition, packaging, or pickup notes..."></textarea></div>`,
       "Publish listing",
       "upload"
@@ -1023,35 +1117,15 @@ function openForm(type, id) {
       "counter"
     );
     document.querySelector('[data-form="counter"]').dataset.offerId = id;
-  } else if (type === "transaction-detail") {
-    const t = state.transactions.find((x) => x.id === id);
-    if (!t) return toast("Deal not found.", "warning");
-    const role = state.activeRole;
-    const unit = t.unit || "kg";
-    let buttons = `<button class="btn btn-outline" data-action="close-modal">Close</button>`;
-    if (t.status === "Offer accepted") {
-      buttons = `<button class="btn btn-danger" data-action="cancel-transaction" data-id="${esc(id)}">Cancel deal</button>${role === "seller" ? `<button class="btn btn-teal" data-action="confirm-pickup" data-id="${esc(id)}">Confirm pickup</button>` : ""}<button class="btn btn-outline" data-action="close-modal">Close</button>`;
-    } else if (t.status === "Pickup confirmed" && role === "seller") {
-      buttons = `<button class="btn btn-teal" data-action="weigh-transaction" data-id="${esc(id)}">Record weight</button><button class="btn btn-outline" data-action="close-modal">Close</button>`;
-    } else if (t.status === "Awaiting buyer confirmation" && role === "buyer") {
-      buttons = `<button class="btn btn-danger" data-action="dispute-transaction" data-id="${esc(id)}">Dispute</button><button class="btn" data-action="confirm-buyer" data-id="${esc(id)}">Confirm weight</button>`;
-    } else if (t.status === "Awaiting payment" && role === "buyer") {
-      buttons = `<button class="btn" data-action="pay-transaction" data-id="${esc(id)}">Pay now (simulated)</button><button class="btn btn-outline" data-action="close-modal">Close</button>`;
-    } else if (t.status === "Awaiting seller confirmation" && role === "seller") {
-      buttons = `<button class="btn" data-action="confirm-seller" data-id="${esc(id)}">Confirm payment</button><button class="btn btn-outline" data-action="close-modal">Close</button>`;
-    }
-    openModal(`<div class="modal-kicker">Deal Tracking</div><h2 id="modal-title">${esc(t.title || t.item)}</h2><p class="modal-intro">${esc(t.id)} · ${esc(t.date)} · ${esc(t.location || "")}</p>
-      <div class="verification-card"><div class="verification-symbol">♻</div><div><h3>${badge(t.status)} ${hazardBadge(t.category)}</h3><p>Quantity: <strong>${esc(t.weight || `${t.quantity} ${unit}`)}</strong><br>Total: <strong>${money(t.total)}</strong><br>Buyer: ${esc(t.buyer)} · Seller: ${esc(t.seller)}</p></div></div>
-      <div style="margin-top:16px">${workflowSteps(t.status)}</div>
-      <div class="modal-actions">${buttons}</div>`);
   } else if (type === "demand-detail") {
     const d = state.demands.find((x) => x.id === id);
     if (!d) return;
     const unit = d.unit || "kg";
-    openModal(`<div class="modal-kicker">Demand Details</div><h2 id="modal-title">${esc(d.title)}</h2><p class="modal-intro">${esc(d.id)} · ${esc(d.category)} / ${esc(d.item)}</p>
+    openModal(`<div class="modal-kicker">Demand Details</div><h2 id="modal-title">${esc(d.title)}</h2><p class="modal-intro">${esc(d.id.slice(0, 8))} · ${esc(d.category)} / ${esc(d.item)}</p>
       ${MAT.isHazardous(d.category) ? `<div class="hazard-banner"><strong>⚠ Hazardous Material Warning</strong>${esc(MAT.HAZARDOUS_WARNING)}</div>` : ""}
       <div class="impact-summary" style="border-top:0;padding-top:0"><div><span>Needed</span><strong>${d.amount} ${esc(unit)}</strong></div><div><span>Collected</span><strong>${d.collected || 0} ${esc(unit)}</strong></div><div><span>Target price</span><strong>${money(d.price)} / ${esc(unit)}</strong></div><div><span>Status</span><strong>${esc(d.status)}</strong></div></div>
-      <div class="modal-actions"><button class="btn btn-outline" data-action="close-modal">Close</button>${d.status !== "Completed" && d.status !== "Cancelled" ? `<button class="btn btn-danger" data-action="cancel-demand" data-id="${esc(d.id)}">Cancel demand</button>` : ""}</div>`);
+      ${d.status === "Open" && d.buyer === currentUser().name ? `<form data-form="extend" data-id="${esc(d.id)}" class="extend-row"><div class="field"><label>New deadline</label><input class="form-control" type="date" name="deadline" min="${esc(d.deadline)}" required></div><button class="btn btn-outline" type="submit">Extend deadline</button></form>` : ""}
+      <div class="modal-actions"><button class="btn btn-outline" data-action="close-modal">${d.status === "Open" ? "Keep matching" : "Close"}</button>${d.status === "Open" && d.buyer === currentUser().name ? `${d.collected > 0 ? `<button class="btn" data-action="close-demand" data-id="${esc(d.id)}">Accept partial &amp; close</button>` : ""}<button class="btn btn-danger" data-action="cancel-demand" data-id="${esc(d.id)}">Cancel remaining</button>` : ""}</div>`);
   } else if (type === "user-detail") {
     const u = state.users.find((x) => String(x.id) === String(id));
     if (u) {
@@ -1060,13 +1134,8 @@ function openForm(type, id) {
   }
 }
 
-function switchUserModal() {
-  const icons = { buyer: "♙", seller: "♻", admin: "⌂" };
-  openModal(`<div class="modal-kicker">Demo Switcher</div><h2 id="modal-title">Switch user</h2><p class="modal-intro">Select a demo account to inspect its dashboard.</p><div class="activity-list">${state.users.filter((u) => u.status !== "Rejected").map((u) => `<button class="quick-action" style="width:100%;margin-bottom:8px" data-action="set-user" data-user-id="${u.id}"><span>${icons[u.role] || "♙"}</span><span style="color:var(--blue)">${esc(u.name)}<small style="display:block;color:var(--muted);font-size:10px;margin-top:2px">${roleTitle(u.role)} · ${esc(u.status)}</small></span><span style="margin-left:auto">→</span></button>`).join("")}</div>`);
-}
-
 function notificationsModal() {
-  openModal(`<div class="modal-kicker">Activity</div><h2 id="modal-title">Notifications</h2><div class="activity-list">${state.notifications.map((n) => `<div class="activity-item"><span class="activity-icon">${esc(n.icon)}</span><div class="activity-copy"><strong>${esc(n.title)}</strong><small>${esc(n.detail)}</small></div></div>`).join("")}</div><div class="modal-actions"><button class="btn btn-outline" data-action="close-modal">Close</button></div>`);
+  openModal(`<div class="modal-kicker">Activity</div><h2 id="modal-title">Notifications</h2><div class="activity-list">${state.notifications.map((n) => `<div class="activity-item"><span class="activity-icon">${esc(n.icon)}</span><div class="activity-copy"><strong>${esc(n.title)}</strong><small>${esc(n.detail)}</small></div></div>`).join("") || `<div class="empty-state">No notifications yet.</div>`}</div><div class="modal-actions"><button class="btn btn-outline" data-action="close-modal">Close</button></div>`);
 }
 
 function workflowInfo() {
@@ -1261,23 +1330,29 @@ document.addEventListener("click", (event) => {
   else if (action === "close-sidebar") { mobileSidebarOpen = false; render(); }
   else if (action === "toggle-ai") { aiOpen = !aiOpen; render(); scrollAiMessages(); }
   else if (action === "ai-chip") { sendAiQuestion(actionBtn.dataset.question); }
-  else if (action === "switch-user") switchUserModal();
-  else if (action === "set-user") {
-    const user = state.users.find((u) => String(u.id) === actionBtn.dataset.userId);
-    if (user) {
-      state.activeRole = user.role;
-      state.userName = user.name;
-      state.page = user.status === "Pending verification" ? "verification-status" : "overview";
-      saveState();
-      closeModal();
-      render();
-      toast(`Signed in as ${user.name}.`);
-    }
+  else if (action === "logout") {
+    api("/api/auth/logout").then(() => location.reload());
+  } else if (action === "check-status") {
+    loadState().then((user) => { state.page = pageFor(user); render(); });
+  } else if (action === "accept-offer" || action === "decline-offer") {
+    send(`/api/offers/${id}/${action === "accept-offer" ? "accept" : "reject"}`, {}, action === "accept-offer" ? "Offer accepted. Stock is reserved." : "Offer rejected.");
+  } else if (action === "remove-listing" || action === "remove-own-listing") {
+    send(`/api/listings/${id}/remove`, {}, "Listing removed.");
+  } else if (action === "cancel-demand") {
+    send(`/api/demands/${id}/cancel`, {}, "Demand cancelled.");
+  } else if (action === "close-demand") {
+    send(`/api/demands/${id}/close`, {}, "Demand closed with the amount received.");
+  } else if (action === "invite") {
+    send(`/api/demands/${id}/invite`, { sellerId: actionBtn.dataset.seller }, "Seller invited.");
+  } else if (action === "explain") {
+    explainMatch(id);
+  } else if (action === "transaction-detail") {
+    txModal(id);
+  } else if (action === "resolve-dispute-modal") {
+    txModal(state.disputes.find((d) => d.id === id)?.transactionId);
   } else if (action === "create-demand") {
-    if (!isApprovedUser()) return toast("Your account must be approved by an admin first.", "warning");
     openForm("demand");
   } else if (action === "upload-waste") {
-    if (!isApprovedUser()) return toast("Your account must be approved by an admin first.", "warning");
     openForm("upload");
   } else if (action === "send-offer") {
     if (!isApprovedUser()) return toast("Your account must be approved by an admin first.", "warning");
@@ -1286,179 +1361,18 @@ document.addEventListener("click", (event) => {
     if (!isApprovedUser()) return toast("Your account must be approved by an admin first.", "warning");
     openForm("offer-listing", id);
   } else if (action === "counter-offer") openForm("counter", id);
-  else if (action === "transaction-detail") openForm("transaction-detail", id);
   else if (action === "demand-detail") openForm("demand-detail", id);
   else if (action === "user-detail") openForm("user-detail", id);
-  else if (action === "notifications") notificationsModal();
+  else if (action === "notifications") {
+    notificationsModal();
+    if (state.notifications.some((n) => n.unread)) api("/api/notifications/read").then(() => state.notifications.forEach((n) => (n.unread = false)));
+  }
   else if (action === "workflow-info") workflowInfo();
   else if (action === "export-report") exportAdminCsv();
-  else if (action === "accept-offer") {
-    if (!isApprovedUser()) return toast("Your account must be approved first.", "warning");
-    const offer = state.offers.find((o) => o.id === id);
-    if (!offer) return;
-    offer.status = "Accepted";
-    const demand = offer.demandId ? state.demands.find((d) => d.id === offer.demandId) : null;
-    const listing = offer.listingId ? state.materials.find((m) => m.id === offer.listingId) : null;
-    if (demand) {
-      demand.status = "In progress";
-      demand.seller = offer.seller;
-    }
-    const trxId = `TRX-${Math.floor(1000 + Math.random() * 8999)}`;
-    const unit = offer.unit || demand?.unit || listing?.unit || "kg";
-    state.transactions.unshift({
-      id: trxId,
-      offerId: offer.id,
-      demandId: offer.demandId || "",
-      listingId: offer.listingId || "",
-      category: offer.category || demand?.category || listing?.category || "Other",
-      item: offer.item || offer.material,
-      title: offer.material,
-      buyer: offer.buyer,
-      seller: offer.seller,
-      quantity: offer.quantity,
-      unit,
-      unitPrice: offer.price,
-      weight: `${offer.quantity} ${unit}`,
-      total: offer.quantity * offer.price,
-      location: demand?.location || listing?.location || currentUser().location,
-      status: "Offer accepted",
-      month: currentMonthKey(),
-      date: todayFormatted(),
-      hazardous: MAT.isHazardous(offer.category || demand?.category || listing?.category)
-    });
-    state.notifications.unshift({ title: `Offer accepted for ${offer.material}`, detail: `${trxId} · Offer accepted`, icon: "✓" });
-    saveState();
-    render();
-    toast("Offer accepted. Deal created in Offer accepted stage.");
-  } else if (action === "decline-offer") {
-    const offer = state.offers.find((o) => o.id === id);
-    if (offer) {
-      offer.status = "Rejected";
-      saveState();
-      render();
-      toast("Offer rejected.");
-    }
-  } else if (action === "verify-user" || action === "reject-user") {
-    const user = state.users.find((u) => String(u.id) === String(id));
-    if (user) {
-      user.status = action === "verify-user" ? "Verified" : "Rejected";
-      saveState();
-      render();
-      toast(`${user.name} ${action === "verify-user" ? "approved" : "rejected"}.`);
-    }
-  } else if (action === "remove-listing" || action === "remove-own-listing") {
-    const idx = state.materials.findIndex((m) => m.id === id);
-    if (idx >= 0) {
-      const removed = state.materials.splice(idx, 1)[0];
-      state.notifications.unshift({ title: `Listing ${removed.title} removed`, detail: `${action === "remove-listing" ? "Removed by admin" : "Deleted by seller"}`, icon: "×" });
-      saveState();
-      render();
-      toast("Listing removed.");
-    }
-  } else if (action === "confirm-pickup") {
-    const t = state.transactions.find((x) => x.id === id);
-    if (t) {
-      t.status = "Pickup confirmed";
-      saveState();
-      closeModal();
-      render();
-      toast("Pickup confirmed. Ready for weighing.");
-    }
-  } else if (action === "weigh-transaction") {
-    const t = state.transactions.find((x) => x.id === id);
-    if (t) {
-      const unit = t.unit || "kg";
-      openModal(`<div class="modal-kicker">Weighing</div><h2 id="modal-title">Record Actual Quantity</h2><p class="modal-intro">${esc(t.title || t.item)} · ${esc(t.id)}</p><form data-form="weigh" data-id="${esc(id)}"><div class="field"><label>Measured quantity (${esc(unit)})</label><input class="form-control" type="number" min="0.1" step="0.1" name="weight" value="${Number(t.quantity) || parseFloat(t.weight) || 1}" required></div><div class="modal-actions"><button type="button" class="btn btn-outline" data-action="close-modal">Cancel</button><button class="btn" type="submit">Save weight</button></div></form>`);
-    }
-  } else if (action === "confirm-buyer") {
-    const t = state.transactions.find((x) => x.id === id);
-    if (t) {
-      t.status = "Awaiting payment";
-      saveState();
-      closeModal();
-      render();
-      toast("Weight confirmed. Proceed to payment.");
-    }
-  } else if (action === "pay-transaction") {
-    const t = state.transactions.find((x) => x.id === id);
-    if (t) {
-      openModal(`<div class="modal-kicker">Simulated Payment</div><h2 id="modal-title">Pay ${money(t.total)}</h2><p class="modal-intro">Pay for ${esc(t.title || t.item)} (${esc(t.id)}) to ${esc(t.seller)}.</p><form data-form="pay" data-id="${esc(id)}"><div class="field"><label>Payment method</label><select class="form-control" name="method"><option>Bank transfer</option><option>Virtual account</option><option>E-wallet</option></select></div><div class="modal-actions"><button type="button" class="btn btn-outline" data-action="close-modal">Cancel</button><button class="btn" type="submit">Confirm simulated payment</button></div></form>`);
-    }
-  } else if (action === "confirm-seller") {
-    const t = state.transactions.find((x) => x.id === id);
-    if (t) {
-      t.status = "Completed";
-      const pay = state.payments.find((p) => p.transactionId === t.id);
-      if (pay) pay.status = "Completed";
-      else {
-        state.payments.unshift({
-          id: `PAY-${Math.floor(1000 + Math.random() * 8999)}`,
-          transactionId: t.id,
-          buyer: t.buyer,
-          seller: t.seller,
-          amount: t.total,
-          method: "Bank transfer",
-          status: "Completed",
-          date: todayFormatted()
-        });
-      }
-      if (t.demandId) {
-        const d = state.demands.find((x) => x.id === t.demandId);
-        if (d) {
-          d.collected = Math.min(d.amount, (Number(d.collected) || 0) + (Number(t.quantity) || 0));
-          if (d.collected >= d.amount) d.status = "Completed";
-        }
-      }
-      if (t.listingId) {
-        const m = state.materials.find((x) => x.id === t.listingId);
-        if (m) {
-          m.amount = Math.max(0, (Number(m.amount) || 0) - (Number(t.quantity) || 0));
-          if (m.amount <= 0) m.status = "Sold";
-        }
-      }
-      state.notifications.unshift({ title: `Deal ${t.id} completed`, detail: `${t.title || t.item} · ${money(t.total)}`, icon: "✓" });
-      saveState();
-      closeModal();
-      render();
-      toast("Payment confirmed. Deal is now completed.");
-    }
-  } else if (action === "dispute-transaction") {
-    const t = state.transactions.find((x) => x.id === id);
-    if (t) {
-      openModal(`<div class="modal-kicker">Dispute</div><h2 id="modal-title">Report Deal Issue</h2><p class="modal-intro">A government admin will review deal ${esc(id)}.</p><form data-form="dispute" data-id="${esc(id)}"><div class="field"><label>Reason</label><textarea class="form-control" name="reason" required placeholder="Describe weight or quality discrepancy..."></textarea></div><div class="modal-actions"><button type="button" class="btn btn-outline" data-action="close-modal">Cancel</button><button class="btn btn-danger" type="submit">Submit dispute</button></div></form>`);
-    }
-  } else if (action === "resolve-dispute-modal") {
-    const d = state.disputes.find((x) => x.id === id);
-    const t = d ? state.transactions.find((x) => x.id === d.transactionId) : null;
-    if (d) {
-      openModal(`<div class="modal-kicker">Admin Mediation</div><h2 id="modal-title">Resolve ${esc(d.id)}</h2><p class="modal-intro">Deal ${esc(d.transactionId)} · ${esc(d.reason)}</p><form data-form="resolve-dispute" data-id="${esc(id)}"><div class="form-grid"><div class="field full"><label>Action on deal</label><select class="form-control" name="outcome"><option value="Awaiting payment">Approve adjusted weight &amp; proceed to payment</option><option value="Completed">Mark deal completed</option><option value="Cancelled">Cancel deal &amp; refund</option></select></div><div class="field"><label>Adjusted quantity (${esc(t?.unit || "kg")})</label><input class="form-control" type="number" min="0.1" step="0.1" name="quantity" value="${Number(t?.quantity) || 1}" required></div><div class="field"><label>Adjusted total (IDR)</label><input class="form-control" type="number" min="0" name="total" value="${Number(t?.total) || 0}" required></div><div class="field full"><label>Resolution note</label><textarea class="form-control" name="resolution" required placeholder="Summary of admin decision..."></textarea></div></div><div class="modal-actions"><button type="button" class="btn btn-outline" data-action="close-modal">Cancel</button><button class="btn" type="submit">Save resolution</button></div></form>`);
-    }
-  } else if (action === "cancel-transaction") {
-    const t = state.transactions.find((x) => x.id === id);
-    if (t) {
-      t.status = "Cancelled";
-      saveState();
-      closeModal();
-      render();
-      toast("Deal cancelled before pickup.");
-    }
-  } else if (action === "cancel-demand") {
-    const d = state.demands.find((x) => x.id === id);
-    if (d) {
-      d.status = "Cancelled";
-      saveState();
-      closeModal();
-      render();
-      toast("Demand cancelled.");
-    }
-  } else if (action === "payment-method") {
-    modalForm(
-      "Add Payment Method",
-      "Save a simulated payment method for checkout.",
-      `<div class="field"><label>Method</label><select class="form-control" name="method"><option>Bank transfer</option><option>Virtual account</option><option>E-wallet</option></select></div><div class="field"><label>Account holder</label><input class="form-control" name="owner" required value="${esc(currentUser().name)}"></div>`,
-      "Save method",
-      "payment-method"
-    );
+  else if (action === "verify-user") {
+    send(`/api/admin/users/${encodeURIComponent(id)}/review`, { decision: "approve" }, "Account approved.");
+  } else if (action === "reject-user") {
+    openModal(`<div class="modal-kicker">Account review</div><h2 id="modal-title">Reject account</h2><p class="modal-intro">The user sees this reason and can fix and resubmit.</p><form data-form="reject" data-id="${esc(id)}"><div class="field"><label>Reason</label><textarea class="form-control" name="reason" required maxlength="500"></textarea></div><div class="modal-actions"><button type="button" class="btn btn-outline" data-action="close-modal">Cancel</button><button class="btn btn-danger" type="submit">Reject account</button></div></form>`);
   }
 });
 
@@ -1490,9 +1404,7 @@ document.addEventListener("change", async (event) => {
     applySellerBrowseFilters();
   } else if (event.target.matches("[data-filter-listing]")) {
     applyBuyerListingFilters();
-  } else if (event.target.matches("[data-demo-select]")) {
-    const emailInput = document.querySelector("[data-login-email]");
-    if (emailInput && event.target.value) emailInput.value = event.target.value;
+
   }
 });
 
@@ -1511,245 +1423,49 @@ document.addEventListener("submit", async (event) => {
     return;
   }
 
+  if (type === "extend") return send(`/api/demands/${form.dataset.id}/extend`, data, "Deadline extended.");
+  if (type === "settings") return send("/api/admin/settings", data, "Fee updated. It applies to new deals.");
+  if (type === "reject") {
+    if (!(await api(`/api/admin/users/${form.dataset.id}/review`, { decision: "reject", reason: data.reason }))) return;
+    await loadState();
+    closeModal();
+    render();
+    return toast("Account rejected.");
+  }
+  if (type === "tx") {
+    const file = form.querySelector('input[type="file"]')?.files[0];
+    delete data.file;
+    if (file) data.photo = await readCompressedImage(file);
+    return send(`/api/transactions/${form.dataset.id}/${form.dataset.step}`, data, "Saved.");
+  }
+  if (type === "upload") {
+    if (!pendingPhotoDataUrl) return toast("Please add a photo of your waste.", "warning");
+    data.photo = pendingPhotoDataUrl;
+  }
+  const urls = { demand: "/api/demands", upload: "/api/listings", offer: "/api/offers", "offer-listing": "/api/offers", counter: `/api/offers/${form.dataset.offerId}/counter` };
+  if (urls[type]) {
+    await send(urls[type], { ...data, ...form.dataset }, "Saved.");
+    if (type === "upload") pendingPhotoDataUrl = "";
+    return;
+  }
+
   if (type === "register") {
-    let response;
-    try {
-      response = await fetch("/api/auth/register", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(data)
-      });
-    } catch {
-      return toast("Could not connect to server.", "warning");
-    }
-    const result = await response.json();
-    if (!response.ok) return toast(result.error || "Registration failed.", "warning");
-    state.users.push(result.user);
-    state.userName = result.user.name;
-    state.activeRole = result.user.role;
-    state.page = "verification-status";
-    saveState();
+    const result = await api("/api/auth/register", data);
+    if (!result) return;
     closeModal();
+    toast(result.message);
+  } else if (type === "resubmit") {
+    if (!(await api("/api/auth/resubmit", data))) return;
+    state.page = pageFor(await loadState());
     render();
-    toast("Account registered. Waiting for admin approval.");
+    toast("Sent for review again.");
   } else if (type === "login") {
-    let response;
-    try {
-      response = await fetch("/api/auth/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: data.email, password: data.password })
-      });
-    } catch {
-      return toast("Could not connect to server.", "warning");
-    }
-    const result = await response.json();
-    if (!response.ok) return toast(result.error || "Invalid credentials.", "warning");
-    const user = result.user;
-    state.activeRole = user.role;
-    state.userName = user.name;
-    state.page = user.status === "Pending verification" ? "verification-status" : "overview";
-    saveState();
+    if (!(await api("/api/auth/login", data))) return;
+    const user = await loadState();
+    state.page = pageFor(user);
     closeModal();
     render();
-    toast(`Signed in as ${user.name}.`, isApprovedUser(user) ? "success" : "warning");
-  } else if (type === "demand") {
-    const item = data.category === "Other" ? data.customItem.trim() : data.item;
-    const demand = {
-      id: `DM-${Math.floor(24030 + Math.random() * 900)}`,
-      title: data.title.trim(),
-      category: data.category,
-      item,
-      unit: data.unit,
-      amount: Number(data.amount),
-      collected: 0,
-      price: Number(data.price),
-      location: data.location.trim(),
-      deadline: data.deadline,
-      date: data.deadline,
-      status: "Open",
-      buyer: currentUser().name,
-      seller: "",
-      note: data.note || "",
-      hazardous: MAT.isHazardous(data.category)
-    };
-    state.demands.unshift(demand);
-    state.notifications.unshift({ title: `New demand: ${demand.title}`, detail: `${demand.id} · ${demand.location}`, icon: "▤" });
-    state.page = "demands";
-    saveState();
-    closeModal();
-    render();
-    toast("Demand published.");
-  } else if (type === "upload") {
-    const item = data.category === "Other" ? data.customItem.trim() : data.item;
-    const listing = {
-      id: `MT-${Math.floor(210 + Math.random() * 780)}`,
-      title: data.title.trim(),
-      category: data.category,
-      item,
-      unit: data.unit,
-      amount: Number(data.amount),
-      condition: data.condition,
-      price: Number(data.price),
-      location: data.location.trim(),
-      note: data.note || "",
-      photo: pendingPhotoDataUrl || categoryDefaultPhoto(data.category, item),
-      hazardous: MAT.isHazardous(data.category),
-      status: "Available",
-      seller: currentUser().name
-    };
-    pendingPhotoDataUrl = "";
-    state.materials.unshift(listing);
-    state.notifications.unshift({ title: `New listing: ${listing.title}`, detail: `${listing.amount} ${listing.unit} · ${listing.location}`, icon: "♻" });
-    state.page = "inventory";
-    saveState();
-    closeModal();
-    render();
-    toast("Listing published.");
-  } else if (type === "offer") {
-    const demand = state.demands.find((d) => d.id === form.dataset.demandId);
-    if (!demand) return;
-    state.offers.unshift({
-      id: `OF-${Math.floor(1000 + Math.random() * 8999)}`,
-      demandId: demand.id,
-      listingId: "",
-      category: demand.category,
-      item: demand.item,
-      material: demand.title,
-      buyer: demand.buyer,
-      seller: currentUser().name,
-      quantity: Number(data.quantity),
-      unit: demand.unit || "kg",
-      price: Number(data.price),
-      note: data.note || "",
-      status: "Waiting",
-      rounds: 1,
-      lastBy: "seller"
-    });
-    state.notifications.unshift({ title: `Offer sent for ${demand.title}`, detail: `${currentUser().name} · Round 1`, icon: "↗" });
-    state.page = "myoffers";
-    saveState();
-    closeModal();
-    render();
-    toast("Offer sent to buyer.");
-  } else if (type === "offer-listing") {
-    const listing = state.materials.find((m) => m.id === form.dataset.listingId);
-    if (!listing) return;
-    state.offers.unshift({
-      id: `OF-${Math.floor(1000 + Math.random() * 8999)}`,
-      demandId: "",
-      listingId: listing.id,
-      category: listing.category,
-      item: listing.item,
-      material: listing.title,
-      buyer: currentUser().name,
-      seller: listing.seller,
-      quantity: Number(data.quantity),
-      unit: listing.unit || "kg",
-      price: Number(data.price),
-      note: data.note || "",
-      status: "Waiting",
-      rounds: 1,
-      lastBy: "buyer"
-    });
-    state.notifications.unshift({ title: `Offer sent on ${listing.title}`, detail: `${currentUser().name} · Round 1`, icon: "↗" });
-    state.page = "offers";
-    saveState();
-    closeModal();
-    render();
-    toast("Offer sent to seller.");
-  } else if (type === "counter") {
-    const offer = state.offers.find((o) => o.id === form.dataset.offerId);
-    if (offer && offer.rounds < 3) {
-      offer.price = Number(data.price);
-      offer.quantity = Number(data.quantity);
-      offer.note = data.note || offer.note;
-      offer.rounds += 1;
-      offer.lastBy = state.activeRole;
-      offer.status = "Waiting";
-      state.notifications.unshift({ title: `Counteroffer for ${offer.material}`, detail: `Round ${offer.rounds} of 3`, icon: "⇄" });
-    }
-    saveState();
-    closeModal();
-    render();
-    toast("Counteroffer sent.");
-  } else if (type === "weigh") {
-    const t = state.transactions.find((x) => x.id === form.dataset.id);
-    if (t) {
-      const qty = Number(data.weight);
-      const unit = t.unit || "kg";
-      const unitPrice = Number(t.unitPrice) || Math.round((Number(t.total) || 0) / (Number(t.quantity) || 1));
-      t.quantity = qty;
-      t.weight = `${qty} ${unit}`;
-      t.total = Math.round(qty * unitPrice);
-      t.status = "Awaiting buyer confirmation";
-      saveState();
-      closeModal();
-      render();
-      toast("Weight recorded. Waiting for buyer confirmation.");
-    }
-  } else if (type === "pay") {
-    const t = state.transactions.find((x) => x.id === form.dataset.id);
-    if (t) {
-      t.status = "Awaiting seller confirmation";
-      state.payments.unshift({
-        id: `PAY-${Math.floor(1000 + Math.random() * 8999)}`,
-        transactionId: t.id,
-        buyer: t.buyer,
-        seller: t.seller,
-        amount: t.total,
-        method: data.method,
-        status: "Pending confirmation",
-        date: todayFormatted()
-      });
-      state.notifications.unshift({ title: `Simulated payment sent for ${t.id}`, detail: `${money(t.total)} via ${data.method}`, icon: "◇" });
-      saveState();
-      closeModal();
-      render();
-      toast("Simulated payment sent. Waiting for seller to confirm.");
-    }
-  } else if (type === "dispute") {
-    const t = state.transactions.find((x) => x.id === form.dataset.id);
-    if (t) {
-      t.status = "Disputed";
-      state.disputes.unshift({
-        id: `DSP-${String(state.disputes.length + 4).padStart(3, "0")}`,
-        transactionId: t.id,
-        filedBy: currentUser().name,
-        reason: data.reason.trim(),
-        status: "Under review",
-        resolution: ""
-      });
-      state.notifications.unshift({ title: `Dispute opened for ${t.id}`, detail: currentUser().name, icon: "⚑" });
-      saveState();
-      closeModal();
-      render();
-      toast("Dispute submitted for government admin review.");
-    }
-  } else if (type === "resolve-dispute") {
-    const d = state.disputes.find((x) => x.id === form.dataset.id);
-    if (d) {
-      d.status = "Resolved";
-      d.resolution = data.resolution.trim();
-      const t = state.transactions.find((x) => x.id === d.transactionId);
-      if (t) {
-        const unit = t.unit || "kg";
-        t.quantity = Number(data.quantity);
-        t.weight = `${Number(data.quantity)} ${unit}`;
-        t.total = Number(data.total);
-        t.status = data.outcome;
-      }
-      saveState();
-      closeModal();
-      render();
-      toast("Dispute resolved.");
-    }
-  } else if (type === "payment-method") {
-    state.paymentMethods.unshift({ method: data.method, owner: data.owner.trim(), account: "•••• demo" });
-    saveState();
-    closeModal();
-    render();
-    toast("Payment method saved.");
+    if (user) toast(`Signed in as ${user.name}.`);
   }
 });
 
@@ -1761,14 +1477,7 @@ document.addEventListener("keydown", (event) => {
 });
 
 async function start() {
-  try {
-    const response = await fetch("/api/state");
-    if (!response.ok) throw new Error(`Load failed: ${response.status}`);
-    state = { ...structuredClone(initialState), ...await response.json() };
-  } catch (error) {
-    console.error("EcoMarket could not load server data.", error);
-    toast("Could not load server data.", "warning");
-  }
+  state.page = pageFor(await loadState());
   render();
 }
 
