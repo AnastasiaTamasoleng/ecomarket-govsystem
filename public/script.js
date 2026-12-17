@@ -250,7 +250,7 @@ function publicPage() {
         <article class="step-card"><div class="step-number">03 — PICKUP, WEIGH &amp; PAY</div><div class="step-icon">✓</div><h3>Verified completion</h3><p>Confirm pickup, record scale weight, let the buyer confirm or dispute, pay, and confirm receipt to complete.</p></article>
       </div>
     </section>
-    <section class="public-section" id="materials" style="background:#fff;border-top:1px solid #e9f0ec;"><div class="section-heading"><div class="eyebrow">Supported Materials</div><h2>12 waste &amp; reusable categories.</h2><p>Trade by kilogram or piece, with automatic hazardous safety warnings for batteries.</p></div>
+    <section class="public-section" id="materials" style="background:#fff;border-top:1px solid #dbe7f1;"><div class="section-heading"><div class="eyebrow">Supported Materials</div><h2>12 waste &amp; reusable categories.</h2><p>Trade by kilogram or piece, with automatic hazardous safety warnings for batteries.</p></div>
       <div class="steps">${MAT.CATEGORIES.slice(0, 6).map((c) => `<article class="step-card"><h3>${esc(c.name)} ${hazardBadge(c.name)}</h3><p>${c.items.length ? esc(c.items.join(", ")) : "Custom item name"}</p></article>`).join("")}</div>
     </section>
     <section class="impact" id="impact"><div class="impact-inner"><div class="impact-title"><div class="eyebrow">Government Oversight</div><h2>Circularity backed by real data.</h2></div><div class="impact-stat"><strong>${totalKg.toLocaleString("en-US")} kg</strong><span>Verified recycled weight</span></div><div class="impact-stat"><strong>2</strong><span>Service areas: Cikarang &amp; Bekasi</span></div><div class="impact-stat"><strong>${state.transactions.filter((t) => t.status === "Completed").length}</strong><span>Completed deals</span></div></div></section>
@@ -1014,7 +1014,7 @@ function workflowSteps(status) {
     "Completed": 6
   };
   const active = map[status] || 0;
-  return `<div class="activity-list">${steps.map((step, i) => `<div class="activity-item"><span class="activity-icon" style="${i < active ? "background:#eaf3eb;color:#0b7a55" : ""}">${i < active ? "✓" : i + 1}</span><div class="activity-copy"><strong>${step}</strong><small>${i < active ? "Done" : i === active ? (status === "Disputed" ? "Paused (Disputed)" : "Next step") : "Pending"}</small></div></div>`).join("")}</div>`;
+  return `<div class="activity-list">${steps.map((step, i) => `<div class="activity-item"><span class="activity-icon" style="${i < active ? "background:#e3eef7;color:#1A3D63" : ""}">${i < active ? "✓" : i + 1}</span><div class="activity-copy"><strong>${step}</strong><small>${i < active ? "Done" : i === active ? (status === "Disputed" ? "Paused (Disputed)" : "Next step") : "Pending"}</small></div></div>`).join("")}</div>`;
 }
 
 function openForm(type, id) {
@@ -1139,7 +1139,7 @@ function notificationsModal() {
 }
 
 function workflowInfo() {
-  openModal(`<div class="modal-kicker">Marketplace Flow</div><h2 id="modal-title">EcoMarket Deal Flow</h2><p class="modal-intro">Register → Admin approves → Demand or listing → Offer → Accept → Pickup → Weighing → Buyer confirms or disputes → Payment → Seller confirms → Completed</p>${workflowSteps("Offer accepted")}<div class="modal-actions"><button class="btn btn-outline" data-action="close-modal">Got it</button></div>`);
+  openModal(`<div class="modal-kicker">Marketplace Flow</div><h2 id="modal-title">EcoMarket Deal Flow</h2><p class="modal-intro">Register → Admin approves → Demand or listing → Offer → Accept → Pickup → Weighing → Buyer confirms or disputes → Payment → Seller confirms → Completed</p><div class="flow-guide">${workflowSteps("")}</div><div class="modal-actions"><button class="btn btn-outline" data-action="close-modal">Got it</button></div>`);
 }
 
 /* Filtering */
